@@ -191,6 +191,10 @@ inputs:
     description: "allows overriding of the terraform cache dir which defaults to ${github.workspace}/cache"
     required: false
     default: ""
+  tool-cache-dir:
+    description: "Directory where the terraform binary installed by this action is stored and reused. Defaults to the runner tool cache ($RUNNER_TOOL_CACHE). Point it at a persistent volume on self-hosted runners to download each version once."
+    required: false
+    default: ""
   cache-dependencies-s3:
     description: "Use S3 for caching terraform/terragrunt dependencies"
     required: false
@@ -375,13 +379,80 @@ runs:
       if: ${{ inputs.cache-dependencies-s3 == 'true' }}
 
     # Then terraform setup happens...
+    # Replaces hashicorp/setup-terraform (terraform_wrapper was already false) so the binary
+    # can be stored under tool-cache-dir (default RUNNER_TOOL_CACHE) in the <tool>/<version>/<arch>
+    # layout and reused when already present. Accepts "1.5.5", "v1.5.5" or "latest".
+    # Writes the TFE credentials block to the CLI config file exactly as setup-terraform did.
     - name: Setup Terraform
-      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-      with:
-        terraform_version: ${{ inputs.terraform-version }}
-        terraform_wrapper: false
-        cli_config_credentials_token: ${{ inputs.terraform-tfe-token || '' }}
-        cli_config_credentials_hostname: ${{ inputs.terraform-tfe-hostname || 'otaco.app' }}
+      shell: bash
+      env:
+        TF_VERSION: ${{ inputs.terraform-version }}
+        TFE_TOKEN: ${{ inputs.terraform-tfe-token || '' }}
+        TFE_HOSTNAME: ${{ inputs.terraform-tfe-hostname || 'otaco.app' }}
+        TOOL_CACHE_DIR: ${{ inputs.tool-cache-dir }}
+      run: |
+        set -euo pipefail
+        if [ "$(echo "$TF_VERSION" | tr '[:upper:]' '[:lower:]')" = "latest" ]; then
+          TF_VERSION=$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+            https://checkpoint-api.hashicorp.com/v1/check/terraform | \
+            sed -n 's/.*"current_version": *"\([^"]*\)".*/\1/p')
+          echo "Latest Terraform version: $TF_VERSION"
+        fi
+        TF_VERSION="${TF_VERSION#v}"
+        case "$TF_VERSION" in
+          [0-9]*.[0-9]*.[0-9]*) ;;
+          *) echo "Unsupported terraform-version '$TF_VERSION': use an exact version (1.5.5) or latest"; exit 1 ;;
+        esac
+
+        case "$(uname -s)" in
+          Linux)  OS=linux ;;
+          Darwin) OS=darwin ;;
+          MINGW*|MSYS*|CYGWIN*|Windows_NT) OS=windows ;;
+          *) echo "Unsupported OS: $(uname -s)"; exit 1 ;;
+        esac
+        case "$(uname -m)" in
+          x86_64|amd64)  ARCH=amd64 ;;
+          aarch64|arm64) ARCH=arm64 ;;
+          i386|i686)     ARCH=386 ;;
+          *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;;
+        esac
+
+        EXT=""; [ "$OS" = "windows" ] && EXT=".exe"
+        CACHE_ROOT="${TOOL_CACHE_DIR:-${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}}"
+        BIN_DIR="$CACHE_ROOT/terraform/${TF_VERSION}/${ARCH}"
+        BIN="$BIN_DIR/terraform${EXT}"
+        mkdir -p "$BIN_DIR"
+
+        if [ -x "$BIN" ] && CHECKPOINT_DISABLE=1 "$BIN" version >/dev/null 2>&1; then
+          echo "Using cached Terraform ${TF_VERSION} from ${BIN}"
+        else
+          URL="https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_${OS}_${ARCH}.zip"
+          echo "Downloading Terraform ${TF_VERSION} from ${URL}"
+          TMP_DIR="$(mktemp -d "$BIN_DIR/.terraform.XXXXXX")"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$TMP_DIR/terraform.zip" "$URL"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q -o "$TMP_DIR/terraform.zip" "terraform${EXT}" -d "$TMP_DIR"
+          else
+            python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], sys.argv[3])" \
+              "$TMP_DIR/terraform.zip" "terraform${EXT}" "$TMP_DIR"
+          fi
+          chmod +x "$TMP_DIR/terraform${EXT}"
+          mv -f "$TMP_DIR/terraform${EXT}" "$BIN"
+          rm -rf "$TMP_DIR"
+        fi
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+        CHECKPOINT_DISABLE=1 "$BIN" version
+
+        if [ -n "$TFE_TOKEN" ] && [ -n "$TFE_HOSTNAME" ]; then
+          if [ "$OS" = "windows" ]; then
+            CREDS_FILE="${TF_CLI_CONFIG_FILE:-${APPDATA}/terraform.rc}"
+          else
+            CREDS_FILE="${TF_CLI_CONFIG_FILE:-${HOME}/.terraformrc}"
+          fi
+          mkdir -p "$(dirname "$CREDS_FILE")"
+          printf 'credentials "%s" {\n  token = "%s"\n}\n' "$TFE_HOSTNAME" "$TFE_TOKEN" >> "$CREDS_FILE"
+          echo "Added credentials for ${TFE_HOSTNAME} to ${CREDS_FILE}"
+        fi
       if: inputs.setup-terraform == 'true'
 
     - name: Setup Checkov
